@@ -90,11 +90,18 @@ public final class Main {
         GuiBase.logHWInfo();
 
         // Start splash screen first, then data models, then controller.
-        if (args.length == 0) {
+        if (args.length == 0 || "duel".equals(mode)) {
+            // Lotus Ledger: a duel boots the UI the normal way and then starts the match.
+            if ("duel".equals(mode) && !DuelLauncher.parse(args)) {
+                System.exit(2);
+            }
             Singletons.initializeOnce(true);
 
             // Controller can now step in and take over.
             Singletons.getControl().initialize();
+            if ("duel".equals(mode)) {
+                DuelLauncher.startWhenReady();
+            }
             return;
         }
 
@@ -113,7 +120,7 @@ public final class Main {
                 break;
 
             default:
-                System.out.println("Unknown mode.\nKnown modes are 'sim', 'parse', 'server'");
+                System.out.println("Unknown mode.\nKnown modes are 'sim', 'parse', 'server', 'duel'");
                 break;
         }
 
