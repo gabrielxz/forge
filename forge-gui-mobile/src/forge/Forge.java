@@ -210,7 +210,7 @@ public class Forge implements ApplicationListener {
         Gdx.input.setCatchKey(Keys.BACK, true);
         destroyThis = true; //Prevent back()
         if (Files.exists(Paths.get(ForgeConstants.DEFAULT_SKINS_DIR+ForgeConstants.ADV_TEXTURE_BG_FILE)))
-            selector = getForgePreferences().getPref(FPref.UI_SELECTOR_MODE);
+            selector = System.getProperty("forge.selector", getForgePreferences().getPref(FPref.UI_SELECTOR_MODE)); // Lotus Ledger duel mode forces Classic
 
         //screenWidth and screenHeight should be set initially and only change upon restarting the app
         screenWidth = Gdx.app.getGraphics().getWidth();

@@ -1,0 +1,298 @@
+package forge.gamemodes.match;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+
+import com.google.common.collect.ImmutableMap;
+
+import forge.LobbyPlayer;
+import forge.deck.Deck;
+import forge.deck.io.DeckSerializer;
+import forge.game.GameOutcome;
+import forge.game.GameRules;
+import forge.game.GameType;
+import forge.game.Match;
+import forge.game.player.PlayerStatistics;
+import forge.game.player.RegisteredPlayer;
+import forge.gui.FThreads;
+import forge.gui.GuiBase;
+import forge.gui.interfaces.IGuiGame;
+import forge.player.GamePlayerUtil;
+
+/**
+ * Lotus Ledger duel mode, shared by both UI ports. The port boots itself the
+ * normal way, waits for its home screen, and then calls {@link #start}. One
+ * match between the human seat and one AI opponent is played, and when the
+ * match ends the outcome is written as JSON for the agent that launched Forge.
+ *
+ * <pre>
+ * duel -id ID -h human.dck -a ai.dck -o outDir [-n "Opponent"] [-p AiProfile] [-m games]
+ *      [-manaburn] [-life N] [-auto] [-exit SECONDS]
+ * </pre>
+ *
+ * {@code -m 3} plays a best-of-three with Forge's own sideboarding between games.
+ * {@code -manaburn} turns on 1993 mana burn. {@code -auto} gives the human seat to
+ * the AI as well, so the whole pipeline can be exercised without anyone at the
+ * keyboard. {@code -exit} closes Forge that many seconds after the result is
+ * written; without it Forge stays on its own match screen until closed by hand.
+ */
+public final class LotusDuel {
+    private static Map<String, String> params;
+
+    private LotusDuel() {
+    }
+
+    public static boolean isDuel(final String[] args) {
+        return args.length > 0 && "duel".equalsIgnoreCase(args[0]);
+    }
+
+    /** Parses the arguments; returns false (after printing usage) when they are unusable. */
+    public static boolean parse(final String[] args) {
+        params = new HashMap<>();
+        String key = null;
+        for (int i = 1; i < args.length; i++) {
+            final String a = args[i];
+            if (a.startsWith("-") && a.length() > 1) {
+                key = a.substring(1);
+                params.put(key, "");
+            } else if (key != null) {
+                params.put(key, a);
+                key = null;
+            }
+        }
+        for (final String required : new String[] { "id", "h", "a", "o" }) {
+            if (params.get(required) == null || params.get(required).isEmpty()) {
+                System.out.println("Syntax: forge duel -id <duelId> -h <human.dck> -a <ai.dck> -o <outDir> [-n <opponent name>] [-p <AI profile>] [-m <games>] [-manaburn] [-life <N>] [-auto] [-exit <seconds>]");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Starts the match. Safe to call from any thread once the UI is up; the
+     * match itself is started on the UI thread. `exitAction` runs when the
+     * result has been written and {@code -exit} was given.
+     */
+    public static void start(final Runnable exitAction) {
+        try {
+            startMatch(exitAction);
+        } catch (final RuntimeException ex) {
+            ex.printStackTrace();
+            writeFailure(ex.toString());
+        }
+    }
+
+    private static void startMatch(final Runnable exitAction) {
+        final Deck human = DeckSerializer.fromFile(new File(params.get("h")));
+        final Deck ai = DeckSerializer.fromFile(new File(params.get("a")));
+        if (human == null || ai == null) {
+            throw new IllegalArgumentException("Could not load a deck: " + params.get("h") + " / " + params.get("a"));
+        }
+        final boolean auto = params.containsKey("auto");
+        final String opponentName = params.getOrDefault("n", ai.getName());
+        final String profile = params.getOrDefault("p", "");
+
+        final RegisteredPlayer humanSeat = new RegisteredPlayer(human);
+        final LobbyPlayer humanPlayer = auto ? GamePlayerUtil.createAiPlayer("Lotus (auto)", profile) : GamePlayerUtil.getGuiPlayer();
+        humanSeat.setPlayer(humanPlayer);
+        final RegisteredPlayer aiSeat = new RegisteredPlayer(ai);
+        aiSeat.setPlayer(GamePlayerUtil.createAiPlayer(opponentName, profile));
+        if (params.containsKey("life")) {
+            final int life = Integer.parseInt(params.get("life"));
+            humanSeat.setStartingLife(life);
+            aiSeat.setStartingLife(life);
+        }
+
+        final List<RegisteredPlayer> seats = new ArrayList<>();
+        seats.add(humanSeat);
+        seats.add(aiSeat);
+
+        final int games = params.containsKey("m") && !params.get("m").isEmpty() ? Integer.parseInt(params.get("m")) : 1;
+        final GameRules rules = new GameRules(GameType.Constructed);
+        rules.setAppliedVariants(EnumSet.of(GameType.Constructed));
+        rules.setGamesPerMatch(games);
+        rules.setPlayForAnte(false);
+        rules.setMatchAnteRarity(false);
+        rules.setManaBurn(params.containsKey("manaburn"));
+        rules.setSideboardForAI(games > 1);
+
+        final HostedMatch hostedMatch = GuiBase.getInterface().hostMatch();
+        final IGuiGame gui = GuiBase.getInterface().getNewGuiGame();
+        hostedMatch.setEndGameHook(() -> {
+            final Match match = hostedMatch.getMatch();
+            if (match != null && !match.isMatchOver()) {
+                System.out.println("Duel game over; match continues (" + match.getOutcomes().size() + " of " + games + ")");
+                return;
+            }
+            try {
+                writeResult(hostedMatch, humanSeat, aiSeat, games);
+            } catch (final RuntimeException ex) {
+                ex.printStackTrace();
+                writeFailure(ex.toString());
+            }
+            if (params.containsKey("exit")) {
+                final int seconds = params.get("exit").isEmpty() ? 5 : Integer.parseInt(params.get("exit"));
+                new Thread(() -> {
+                    sleep(seconds * 1000L);
+                    // The port's exit path can wait on its UI thread while the match screen is up; halt if it stalls.
+                    new Thread(() -> {
+                        sleep(10_000L);
+                        Runtime.getRuntime().halt(0);
+                    }, "lotus-halt").start();
+                    exitAction.run();
+                }, "lotus-exit").start();
+            }
+        });
+        final Map<RegisteredPlayer, IGuiGame> guis = ImmutableMap.of(humanSeat, gui);
+        FThreads.invokeInEdtNowOrLater(() -> hostedMatch.startMatch(rules, null, seats, guis, null));
+    }
+
+    private static void writeResult(final HostedMatch hostedMatch, final RegisteredPlayer humanSeat, final RegisteredPlayer aiSeat, final int games) {
+        final Match match = hostedMatch.getMatch();
+        final List<GameOutcome> outcomes = match == null ? new ArrayList<>() : new ArrayList<>(match.getOutcomes());
+        if (outcomes.isEmpty()) {
+            writeFailure("Match ended without an outcome.");
+            return;
+        }
+        int humanWins = 0;
+        int aiWins = 0;
+        for (final GameOutcome o : outcomes) {
+            if (o.isDraw()) {
+                continue;
+            }
+            if (o.isWinner(humanSeat)) {
+                humanWins++;
+            } else if (o.isWinner(aiSeat)) {
+                aiWins++;
+            }
+        }
+        final GameOutcome last = outcomes.get(outcomes.size() - 1);
+        final StringBuilder sb = new StringBuilder();
+        sb.append("{");
+        field(sb, "duelId", params.get("id")).append(",");
+        field(sb, "games", games).append(",");
+        field(sb, "humanWins", humanWins).append(",");
+        field(sb, "aiWins", aiWins).append(",");
+        field(sb, "draw", humanWins == aiWins).append(",");
+        field(sb, "humanWon", humanWins > aiWins).append(",");
+        field(sb, "winner", humanWins == aiWins ? null : (humanWins > aiWins ? humanSeat : aiSeat).getPlayer().getName()).append(",");
+        field(sb, "winCondition", last.getWinCondition() == null ? null : last.getWinCondition().name()).append(",");
+        field(sb, "lastTurn", last.getLastTurnNumber()).append(",");
+        field(sb, "lifeDelta", last.getLifeDelta()).append(",");
+        field(sb, "winSpellEffect", last.getWinSpellEffect()).append(",");
+        field(sb, "manaBurn", params.containsKey("manaburn")).append(",");
+        field(sb, "auto", params.containsKey("auto")).append(",");
+        sb.append("\"gameOutcomes\":[");
+        boolean firstGame = true;
+        for (final GameOutcome o : outcomes) {
+            if (!firstGame) {
+                sb.append(",");
+            }
+            firstGame = false;
+            sb.append("{");
+            field(sb, "draw", o.isDraw()).append(",");
+            field(sb, "humanWon", !o.isDraw() && o.isWinner(humanSeat)).append(",");
+            field(sb, "winCondition", o.getWinCondition() == null ? null : o.getWinCondition().name()).append(",");
+            field(sb, "lastTurn", o.getLastTurnNumber()).append(",");
+            field(sb, "lifeDelta", o.getLifeDelta());
+            sb.append("}");
+        }
+        sb.append("],");
+        sb.append("\"players\":[");
+        boolean first = true;
+        for (final Entry<RegisteredPlayer, PlayerStatistics> e : last) {
+            if (!first) {
+                sb.append(",");
+            }
+            first = false;
+            sb.append("{");
+            field(sb, "name", e.getKey().getPlayer().getName()).append(",");
+            field(sb, "seat", e.getKey() == humanSeat ? "human" : e.getKey() == aiSeat ? "ai" : "other").append(",");
+            field(sb, "outcome", last.getOutcomeString(e.getKey()));
+            sb.append("}");
+        }
+        sb.append("],");
+        sb.append("\"outcomeStrings\":[");
+        first = true;
+        for (final String s : last.getOutcomeStrings()) {
+            if (!first) {
+                sb.append(",");
+            }
+            first = false;
+            sb.append(quote(s));
+        }
+        sb.append("]}");
+        write(sb.toString());
+    }
+
+    public static void writeFailure(final String message) {
+        final StringBuilder sb = new StringBuilder("{");
+        field(sb, "duelId", params.get("id")).append(",");
+        field(sb, "error", message);
+        sb.append("}");
+        write(sb.toString());
+    }
+
+    private static void write(final String json) {
+        final File dir = new File(params.get("o"));
+        dir.mkdirs();
+        final File tmp = new File(dir, "duel-" + params.get("id") + ".json.tmp");
+        final File out = new File(dir, "duel-" + params.get("id") + ".json");
+        try {
+            Files.write(tmp.toPath(), json.getBytes(StandardCharsets.UTF_8));
+            Files.move(tmp.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            System.out.println("Duel result written to " + out.getAbsolutePath());
+        } catch (final IOException ex) {
+            ex.printStackTrace();
+        }
+    }
+
+    private static void sleep(final long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (final InterruptedException ignored) {
+        }
+    }
+
+    private static StringBuilder field(final StringBuilder sb, final String name, final Object value) {
+        sb.append(quote(name)).append(":");
+        if (value == null) {
+            sb.append("null");
+        } else if (value instanceof Boolean || value instanceof Number) {
+            sb.append(value);
+        } else {
+            sb.append(quote(value.toString()));
+        }
+        return sb;
+    }
+
+    private static String quote(final String s) {
+        final StringBuilder sb = new StringBuilder("\"");
+        for (final char c : s.toCharArray()) {
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        return sb.append('"').toString();
+    }
+}

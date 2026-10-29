@@ -2,6 +2,9 @@ package forge.app;
 
 import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.backends.lwjgl3.Lwjgl3Graphics;
+import forge.Forge;
+import forge.gamemodes.match.LotusDuel;
+import forge.gui.FThreads;
 import forge.interfaces.IDeviceAdapter;
 import forge.util.*;
 import org.apache.commons.lang3.tuple.Pair;
@@ -19,10 +22,46 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class Main {
     private static final String versionString = BuildInfo.getVersionString();
     public static void main(String[] args) {
+        // Lotus Ledger: a duel boots the Classic UI the normal way and then starts the match.
+        if (LotusDuel.isDuel(args)) {
+            if (!LotusDuel.parse(args)) {
+                System.exit(2);
+            }
+            System.setProperty("forge.selector", "Classic");
+            // Forge's classes touch Gdx.graphics when they load, so every check runs on the Gdx thread.
+            final Thread waiter = new Thread(() -> {
+                final AtomicBoolean started = new AtomicBoolean(false);
+                while (!started.get()) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (final InterruptedException ignored) {
+                    }
+                    if (Gdx.app == null || Gdx.graphics == null) {
+                        continue;
+                    }
+                    Gdx.app.postRunnable(() -> {
+                        // HomeScreen must not be touched before the skin is loaded; the current screen is only set once it is.
+                        if (!started.get() && Forge.afterDBloaded && Forge.safeToClose && Forge.getCurrentScreen() != null) {
+                            started.set(true);
+                            new Thread(() -> {
+                                try {
+                                    Thread.sleep(2000); // let the opening transition finish
+                                } catch (final InterruptedException ignored) {
+                                }
+                                LotusDuel.start(() -> FThreads.invokeInEdtNowOrLater(() -> Forge.exit(true)));
+                            }, "lotus-duel-start").start();
+                        }
+                    });
+                }
+            }, "lotus-duel");
+            waiter.setDaemon(true);
+            waiter.start();
+        }
         if (!OperatingSystem.isWindows()) {
             /* Prevents crash on non Windows OS before creating the LWJGL3 window.
                It seems it defeats the purpose of having a splash image since
