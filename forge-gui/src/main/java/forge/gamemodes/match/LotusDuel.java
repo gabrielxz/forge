@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableMap;
 
@@ -47,8 +48,14 @@ import forge.player.GamePlayerUtil;
  */
 public final class LotusDuel {
     private static Map<String, String> params;
+    private static Consumer<String> resultListener;
 
     private LotusDuel() {
+    }
+
+    /** Receives the result JSON once it is written. The Android port posts it over HTTPS; the desktop agent reads the file. */
+    public static void setResultListener(final Consumer<String> listener) {
+        resultListener = listener;
     }
 
     public static boolean isDuel(final String[] args) {
@@ -254,6 +261,9 @@ public final class LotusDuel {
             System.out.println("Duel result written to " + out.getAbsolutePath());
         } catch (final IOException ex) {
             ex.printStackTrace();
+        }
+        if (resultListener != null) {
+            resultListener.accept(json);
         }
     }
 

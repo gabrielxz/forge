@@ -60,7 +60,6 @@ import com.badlogic.gdx.backends.android.AndroidApplicationConfiguration;
 import com.badlogic.gdx.backends.android.AndroidAudio;
 import com.badlogic.gdx.backends.android.AsynchronousAndroidAudio;
 import com.getkeepsafe.relinker.ReLinker;
-import de.cketti.fileprovider.PublicFileProvider;
 import forge.util.HWInfo;
 import forge.Forge;
 import forge.interfaces.IDeviceAdapter;
@@ -506,6 +505,9 @@ public class Main extends AndroidApplication {
     }
 
     private boolean checkPermission() {
+        // Lotus Ledger build: Android 11 and later keep Forge's files in app-specific storage, which needs no permission.
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.Q)
+            return true;
         int pid = android.os.Process.myPid();
         int uid = android.os.Process.myUid();
         try {
@@ -806,11 +808,8 @@ public class Main extends AndroidApplication {
                     startActivity(intent);
                     return true;
                 } else {
-                    Intent intent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
-                    intent.setData(PublicFileProvider.getUriForFile(getContext(), "com.mydomain.publicfileprovider", new File(filename)));
-                    intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivity(intent);
-                    return true;
+                    // Lotus Ledger build: no self-update, which would replace the duel build with upstream Forge.
+                    return false;
                 }
             } catch (Exception e) {
                 e.printStackTrace();
