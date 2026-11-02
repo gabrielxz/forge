@@ -40,11 +40,11 @@ public class AssetsDownloader {
             return;
         final String versionString = Forge.getDeviceAdapter().getVersionString();
         Forge.getSplashScreen().getProgressBar().setDescription("Checking for updates...");
-        if (versionString.contains("GIT")) {
-            if (!GuiBase.isAndroid()) {
-                run(runnable);
-                return;
-            }
+        // Lotus Ledger: the desktop build of this fork is never replaced by an upstream
+        // release, and it runs from a res folder with no assets to fetch, so it skips the check.
+        if (!GuiBase.isAndroid()) {
+            run(runnable);
+            return;
         }
 
         final String packageSize = GuiBase.isAndroid() ? "160MB" : "270MB";
