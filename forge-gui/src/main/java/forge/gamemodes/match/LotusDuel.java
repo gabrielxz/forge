@@ -24,6 +24,8 @@ import forge.game.GameType;
 import forge.game.Match;
 import forge.game.player.PlayerStatistics;
 import forge.game.player.RegisteredPlayer;
+import forge.gamemodes.puzzle.Puzzle;
+import forge.gamemodes.puzzle.PuzzleIO;
 import forge.gui.FThreads;
 import forge.gui.GuiBase;
 import forge.gui.interfaces.IGuiGame;
@@ -37,8 +39,16 @@ import forge.player.GamePlayerUtil;
  *
  * <pre>
  * duel -id ID -h human.dck -a ai.dck -o outDir [-n "Opponent"] [-p AiProfile] [-m games]
- *      [-manaburn] [-life N] [-auto] [-exit SECONDS]
+ *      [-manaburn] [-life N] [-lifeh N] [-lifea N] [-hand N] [-vanguard] [-auto] [-exit SECONDS]
+ * duel -id ID -puzzle file.pzl -o outDir [-n "Opponent"] [-p AiProfile] [-auto] [-exit SECONDS]
  * </pre>
+ *
+ * {@code -life} sets both seats' starting life; {@code -lifeh} and {@code -lifea} set one
+ * seat each. {@code -hand} sets both opening hand sizes. {@code -vanguard} plays the
+ * Vanguard variant: each deck's [Avatar] section is that seat's avatar, and the avatar's
+ * life and hand modifiers apply on top of the starting values. {@code -puzzle} plays a Forge
+ * puzzle file instead of two decks; the human seat solves it when the human wins.
+ * {@link LotusCapabilities} lists what this build supports, for the app's version check.
  *
  * {@code -m 3} plays a best-of-three with Forge's own sideboarding between games.
  * {@code -manaburn} turns on 1993 mana burn. {@code -auto} gives the human seat to
@@ -76,7 +86,8 @@ public final class LotusDuel {
                 key = null;
             }
         }
-        for (final String required : new String[] { "id", "h", "a", "o" }) {
+        final String[] needed = params.containsKey("puzzle") ? new String[] { "id", "o", "puzzle" } : new String[] { "id", "h", "a", "o" };
+        for (final String required : needed) {
             if (params.get(required) == null || params.get(required).isEmpty()) {
                 System.out.println("Syntax: forge duel -id <duelId> -h <human.dck> -a <ai.dck> -o <outDir> [-n <opponent name>] [-p <AI profile>] [-m <games>] [-manaburn] [-life <N>] [-auto] [-exit <seconds>]");
                 return false;
@@ -99,7 +110,15 @@ public final class LotusDuel {
         }
     }
 
+    private static int intParam(final String key) {
+        return Integer.parseInt(params.get(key));
+    }
+
     private static void startMatch(final Runnable exitAction) {
+        if (params.containsKey("puzzle")) {
+            startPuzzle(exitAction);
+            return;
+        }
         final Deck human = DeckSerializer.fromFile(new File(params.get("h")));
         final Deck ai = DeckSerializer.fromFile(new File(params.get("a")));
         if (human == null || ai == null) {
@@ -115,9 +134,29 @@ public final class LotusDuel {
         final RegisteredPlayer aiSeat = new RegisteredPlayer(ai);
         aiSeat.setPlayer(GamePlayerUtil.createAiPlayer(opponentName, profile));
         if (params.containsKey("life")) {
-            final int life = Integer.parseInt(params.get("life"));
+            final int life = intParam("life");
             humanSeat.setStartingLife(life);
             aiSeat.setStartingLife(life);
+        }
+        if (params.containsKey("lifeh")) {
+            humanSeat.setStartingLife(intParam("lifeh"));
+        }
+        if (params.containsKey("lifea")) {
+            aiSeat.setStartingLife(intParam("lifea"));
+        }
+        if (params.containsKey("hand")) {
+            humanSeat.setStartingHand(intParam("hand"));
+            aiSeat.setStartingHand(intParam("hand"));
+        }
+        final boolean vanguard = params.containsKey("vanguard");
+        if (vanguard) {
+            // Avatars add their life and hand modifiers to whatever the seat starts with.
+            humanSeat.assignVanguardAvatar();
+            aiSeat.assignVanguardAvatar();
+            if (humanSeat.getVanguardAvatars() == null || humanSeat.getVanguardAvatars().isEmpty()
+                    || aiSeat.getVanguardAvatars() == null || aiSeat.getVanguardAvatars().isEmpty()) {
+                throw new IllegalArgumentException("Vanguard needs an [Avatar] section in both decks.");
+            }
         }
 
         final List<RegisteredPlayer> seats = new ArrayList<>();
@@ -126,7 +165,7 @@ public final class LotusDuel {
 
         final int games = params.containsKey("m") && !params.get("m").isEmpty() ? Integer.parseInt(params.get("m")) : 1;
         final GameRules rules = new GameRules(GameType.Constructed);
-        rules.setAppliedVariants(EnumSet.of(GameType.Constructed));
+        rules.setAppliedVariants(vanguard ? EnumSet.of(GameType.Constructed, GameType.Vanguard) : EnumSet.of(GameType.Constructed));
         rules.setGamesPerMatch(games);
         rules.setPlayForAnte(false);
         rules.setMatchAnteRarity(false);
@@ -142,29 +181,74 @@ public final class LotusDuel {
                 return;
             }
             try {
-                writeResult(hostedMatch, humanSeat, aiSeat, games);
+                writeResult(hostedMatch, humanSeat, aiSeat, games, null);
             } catch (final RuntimeException ex) {
                 ex.printStackTrace();
                 writeFailure(ex.toString());
             }
-            if (params.containsKey("exit")) {
-                final int seconds = params.get("exit").isEmpty() ? 5 : Integer.parseInt(params.get("exit"));
-                new Thread(() -> {
-                    sleep(seconds * 1000L);
-                    // The port's exit path can wait on its UI thread while the match screen is up; halt if it stalls.
-                    new Thread(() -> {
-                        sleep(10_000L);
-                        Runtime.getRuntime().halt(0);
-                    }, "lotus-halt").start();
-                    exitAction.run();
-                }, "lotus-exit").start();
-            }
+            scheduleExit(exitAction);
         });
         final Map<RegisteredPlayer, IGuiGame> guis = ImmutableMap.of(humanSeat, gui);
         FThreads.invokeInEdtNowOrLater(() -> hostedMatch.startMatch(rules, null, seats, guis, null));
     }
 
-    private static void writeResult(final HostedMatch hostedMatch, final RegisteredPlayer humanSeat, final RegisteredPlayer aiSeat, final int games) {
+    private static void scheduleExit(final Runnable exitAction) {
+        if (!params.containsKey("exit")) {
+            return;
+        }
+        final int seconds = params.get("exit").isEmpty() ? 5 : intParam("exit");
+        new Thread(() -> {
+            sleep(seconds * 1000L);
+            // The port's exit path can wait on its UI thread while the match screen is up; halt if it stalls.
+            new Thread(() -> {
+                sleep(10_000L);
+                Runtime.getRuntime().halt(0);
+            }, "lotus-halt").start();
+            exitAction.run();
+        }, "lotus-exit").start();
+    }
+
+    /** A Forge puzzle: empty libraries, the puzzle's board applied when the game starts, solved when the human wins. */
+    private static void startPuzzle(final Runnable exitAction) {
+        final File file = new File(params.get("puzzle"));
+        final Puzzle puzzle = loadPuzzle(file);
+        final boolean auto = params.containsKey("auto");
+        final String profile = params.getOrDefault("p", "");
+        final RegisteredPlayer humanSeat = new RegisteredPlayer(new Deck());
+        humanSeat.setPlayer(auto ? GamePlayerUtil.createAiPlayer("Lotus (auto)", profile) : GamePlayerUtil.getGuiPlayer());
+        humanSeat.setStartingHand(0);
+        final RegisteredPlayer aiSeat = new RegisteredPlayer(new Deck());
+        aiSeat.setPlayer(GamePlayerUtil.createAiPlayer(params.getOrDefault("n", "Puzzle"), profile));
+        aiSeat.setStartingHand(0);
+        final List<RegisteredPlayer> seats = new ArrayList<>();
+        seats.add(humanSeat);
+        seats.add(aiSeat);
+        final GameRules rules = new GameRules(GameType.Puzzle);
+        rules.setGamesPerMatch(1);
+        final HostedMatch hostedMatch = GuiBase.getInterface().hostMatch();
+        hostedMatch.setStartGameHook(() -> puzzle.applyToGame(hostedMatch.getGame()));
+        hostedMatch.setEndGameHook(() -> {
+            try {
+                writeResult(hostedMatch, humanSeat, aiSeat, 1, puzzle);
+            } catch (final RuntimeException ex) {
+                ex.printStackTrace();
+                writeFailure(ex.toString());
+            }
+            scheduleExit(exitAction);
+        });
+        final Map<RegisteredPlayer, IGuiGame> guis = ImmutableMap.of(humanSeat, GuiBase.getInterface().getNewGuiGame());
+        FThreads.invokeInEdtNowOrLater(() -> hostedMatch.startMatch(rules, null, seats, guis, null));
+    }
+
+    static Puzzle loadPuzzle(final File file) {
+        if (!file.isFile()) {
+            throw new IllegalArgumentException("No puzzle file at " + file);
+        }
+        final Map<String, List<String>> sections = forge.util.FileSection.parseSections(forge.util.FileUtil.readFile(file));
+        return new Puzzle(sections, file.getName().replace(PuzzleIO.SUFFIX_DATA, ""), false);
+    }
+
+    private static void writeResult(final HostedMatch hostedMatch, final RegisteredPlayer humanSeat, final RegisteredPlayer aiSeat, final int games, final Puzzle puzzle) {
         final Match match = hostedMatch.getMatch();
         final List<GameOutcome> outcomes = match == null ? new ArrayList<>() : new ArrayList<>(match.getOutcomes());
         if (outcomes.isEmpty()) {
@@ -187,6 +271,7 @@ public final class LotusDuel {
         final StringBuilder sb = new StringBuilder();
         sb.append("{");
         field(sb, "duelId", params.get("id")).append(",");
+        field(sb, "specVersion", LotusCapabilities.SPEC_VERSION).append(",");
         field(sb, "games", games).append(",");
         field(sb, "humanWins", humanWins).append(",");
         field(sb, "aiWins", aiWins).append(",");
@@ -199,6 +284,16 @@ public final class LotusDuel {
         field(sb, "winSpellEffect", last.getWinSpellEffect()).append(",");
         field(sb, "manaBurn", params.containsKey("manaburn")).append(",");
         field(sb, "auto", params.containsKey("auto")).append(",");
+        field(sb, "profile", params.getOrDefault("p", "")).append(",");
+        field(sb, "vanguard", params.containsKey("vanguard")).append(",");
+        field(sb, "startingLifeHuman", humanSeat.getStartingLife()).append(",");
+        field(sb, "startingLifeAi", aiSeat.getStartingLife()).append(",");
+        field(sb, "startingHandHuman", humanSeat.getStartingHand()).append(",");
+        field(sb, "startingHandAi", aiSeat.getStartingHand()).append(",");
+        if (puzzle != null) {
+            field(sb, "puzzle", puzzle.getName()).append(",");
+            field(sb, "puzzleSolved", humanWins > aiWins).append(",");
+        }
         sb.append("\"gameOutcomes\":[");
         boolean firstGame = true;
         for (final GameOutcome o : outcomes) {

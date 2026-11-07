@@ -120,6 +120,10 @@ public class Puzzle extends GameState implements InventoryItem, Comparable<Puzzl
                 human = p;
             }
         }
+        // Lotus Ledger: with the AI on the puzzle's seat (an automated solve) there is no GUI player; the puzzle's HUMAN is seat 0, as in GameState.
+        if (human == null) {
+            human = game.getPlayers().get(0);
+        }
 
         Card goalCard = new Card(-1, game);
 
