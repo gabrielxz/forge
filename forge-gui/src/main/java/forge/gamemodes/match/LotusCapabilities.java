@@ -9,7 +9,7 @@ package forge.gamemodes.match;
  */
 public final class LotusCapabilities {
     /** Bumped when the result JSON or the argument contract changes. */
-    public static final int SPEC_VERSION = 2;
+    public static final int SPEC_VERSION = 3;
 
     static final String[] FEATURES = {
         "constructed",
@@ -21,6 +21,7 @@ public final class LotusCapabilities {
         "starting_hand",
         "vanguard",
         "puzzle",
+        "match_log",
     };
 
     private LotusCapabilities() {

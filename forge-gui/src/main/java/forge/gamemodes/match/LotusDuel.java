@@ -22,6 +22,7 @@ import forge.game.GameOutcome;
 import forge.game.GameRules;
 import forge.game.GameType;
 import forge.game.Match;
+import forge.game.player.PlayerOutcome;
 import forge.game.player.PlayerStatistics;
 import forge.game.player.RegisteredPlayer;
 import forge.gamemodes.puzzle.Puzzle;
@@ -39,7 +40,7 @@ import forge.player.GamePlayerUtil;
  *
  * <pre>
  * duel -id ID -h human.dck -a ai.dck -o outDir [-n "Opponent"] [-p AiProfile] [-m games]
- *      [-manaburn] [-life N] [-lifeh N] [-lifea N] [-hand N] [-vanguard] [-auto] [-exit SECONDS]
+ *      [-manaburn] [-life N] [-lifeh N] [-lifea N] [-hand N] [-vanguard] [-auto [-ph AiProfile]] [-exit SECONDS]
  * duel -id ID -puzzle file.pzl -o outDir [-n "Opponent"] [-p AiProfile] [-auto] [-exit SECONDS]
  * </pre>
  *
@@ -49,6 +50,11 @@ import forge.player.GamePlayerUtil;
  * life and hand modifiers apply on top of the starting values. {@code -puzzle} plays a Forge
  * puzzle file instead of two decks; the human seat solves it when the human wins.
  * {@link LotusCapabilities} lists what this build supports, for the app's version check.
+ * Every entry in {@code gameOutcomes} carries a {@code log} ({@link LotusMatchLog}): per seat,
+ * the cards cast, activated, triggered, attacking and dealing damage, life and the final board.
+ *
+ * {@code -ph} (with {@code -auto}) gives the human seat's AI its own profile; the result's
+ * {@code profileHuman} reports it.
  *
  * {@code -m 3} plays a best-of-three with Forge's own sideboarding between games.
  * {@code -manaburn} turns on 1993 mana burn. {@code -auto} gives the human seat to
@@ -59,6 +65,8 @@ import forge.player.GamePlayerUtil;
 public final class LotusDuel {
     private static Map<String, String> params;
     private static Consumer<String> resultListener;
+    /** One log per game of the match, in order. */
+    private static final List<LotusMatchLog> logs = new ArrayList<>();
 
     private LotusDuel() {
     }
@@ -129,7 +137,8 @@ public final class LotusDuel {
         final String profile = params.getOrDefault("p", "");
 
         final RegisteredPlayer humanSeat = new RegisteredPlayer(human);
-        final LobbyPlayer humanPlayer = auto ? GamePlayerUtil.createAiPlayer("Lotus (auto)", profile) : GamePlayerUtil.getGuiPlayer();
+        // -ph gives the auto human seat its own profile, so two profiles can be compared on the same decks.
+        final LobbyPlayer humanPlayer = auto ? GamePlayerUtil.createAiPlayer("Lotus (auto)", params.getOrDefault("ph", profile)) : GamePlayerUtil.getGuiPlayer();
         humanSeat.setPlayer(humanPlayer);
         final RegisteredPlayer aiSeat = new RegisteredPlayer(ai);
         aiSeat.setPlayer(GamePlayerUtil.createAiPlayer(opponentName, profile));
@@ -174,7 +183,10 @@ public final class LotusDuel {
 
         final HostedMatch hostedMatch = GuiBase.getInterface().hostMatch();
         final IGuiGame gui = GuiBase.getInterface().getNewGuiGame();
+        logs.clear();
+        hostedMatch.setStartGameHook(() -> logs.add(LotusMatchLog.begin(hostedMatch.getGame(), humanSeat, aiSeat)));
         hostedMatch.setEndGameHook(() -> {
+            finishLog();
             final Match match = hostedMatch.getMatch();
             if (match != null && !match.isMatchOver()) {
                 System.out.println("Duel game over; match continues (" + match.getOutcomes().size() + " of " + games + ")");
@@ -226,8 +238,13 @@ public final class LotusDuel {
         final GameRules rules = new GameRules(GameType.Puzzle);
         rules.setGamesPerMatch(1);
         final HostedMatch hostedMatch = GuiBase.getInterface().hostMatch();
-        hostedMatch.setStartGameHook(() -> puzzle.applyToGame(hostedMatch.getGame()));
+        logs.clear();
+        hostedMatch.setStartGameHook(() -> {
+            puzzle.applyToGame(hostedMatch.getGame());
+            logs.add(LotusMatchLog.begin(hostedMatch.getGame(), humanSeat, aiSeat));
+        });
         hostedMatch.setEndGameHook(() -> {
+            finishLog();
             try {
                 writeResult(hostedMatch, humanSeat, aiSeat, 1, puzzle);
             } catch (final RuntimeException ex) {
@@ -238,6 +255,17 @@ public final class LotusDuel {
         });
         final Map<RegisteredPlayer, IGuiGame> guis = ImmutableMap.of(humanSeat, GuiBase.getInterface().getNewGuiGame());
         FThreads.invokeInEdtNowOrLater(() -> hostedMatch.startMatch(rules, null, seats, guis, null));
+    }
+
+    private static void finishLog() {
+        if (logs.isEmpty()) {
+            return;
+        }
+        try {
+            logs.get(logs.size() - 1).finish();
+        } catch (final RuntimeException ex) {
+            ex.printStackTrace();
+        }
     }
 
     static Puzzle loadPuzzle(final File file) {
@@ -285,6 +313,7 @@ public final class LotusDuel {
         field(sb, "manaBurn", params.containsKey("manaburn")).append(",");
         field(sb, "auto", params.containsKey("auto")).append(",");
         field(sb, "profile", params.getOrDefault("p", "")).append(",");
+        field(sb, "profileHuman", params.containsKey("auto") ? params.getOrDefault("ph", params.getOrDefault("p", "")) : null).append(",");
         field(sb, "vanguard", params.containsKey("vanguard")).append(",");
         field(sb, "startingLifeHuman", humanSeat.getStartingLife()).append(",");
         field(sb, "startingLifeAi", aiSeat.getStartingLife()).append(",");
@@ -296,7 +325,8 @@ public final class LotusDuel {
         }
         sb.append("\"gameOutcomes\":[");
         boolean firstGame = true;
-        for (final GameOutcome o : outcomes) {
+        for (int i = 0; i < outcomes.size(); i++) {
+            final GameOutcome o = outcomes.get(i);
             if (!firstGame) {
                 sb.append(",");
             }
@@ -306,7 +336,9 @@ public final class LotusDuel {
             field(sb, "humanWon", !o.isDraw() && o.isWinner(humanSeat)).append(",");
             field(sb, "winCondition", o.getWinCondition() == null ? null : o.getWinCondition().name()).append(",");
             field(sb, "lastTurn", o.getLastTurnNumber()).append(",");
-            field(sb, "lifeDelta", o.getLifeDelta());
+            field(sb, "lifeDelta", o.getLifeDelta()).append(",");
+            sb.append("\"log\":");
+            appendLog(sb, i < logs.size() ? logs.get(i) : null, o, humanSeat, aiSeat);
             sb.append("}");
         }
         sb.append("],");
@@ -335,6 +367,77 @@ public final class LotusDuel {
         }
         sb.append("]}");
         write(sb.toString());
+    }
+
+    /** A game's {@link LotusMatchLog} as JSON, or null when the game was not logged. */
+    private static void appendLog(final StringBuilder sb, final LotusMatchLog log, final GameOutcome o, final RegisteredPlayer humanSeat, final RegisteredPlayer aiSeat) {
+        if (log == null) {
+            sb.append("null");
+            return;
+        }
+        String lossReason = null;
+        for (final Entry<RegisteredPlayer, PlayerStatistics> e : o) {
+            log.setMulligans(e.getKey() == humanSeat ? "human" : e.getKey() == aiSeat ? "ai" : "other", e.getValue().getMulliganCount());
+            final PlayerOutcome po = e.getValue().getOutcome();
+            if (po != null && po.lossState != null && !o.isDraw() && !o.isWinner(e.getKey())) {
+                lossReason = po.lossState.name();
+            }
+        }
+        sb.append("{");
+        field(sb, "lossReason", lossReason).append(",");
+        final String loser = o.isDraw() ? null : o.isWinner(humanSeat) ? "ai" : "human";
+        final String[] blow = loser == null ? null : log.finalBlow(loser);
+        sb.append("\"finalBlow\":");
+        if (blow == null) {
+            sb.append("null");
+        } else {
+            sb.append("{");
+            field(sb, "seat", blow[0]).append(",");
+            field(sb, "card", blow[1]);
+            sb.append("}");
+        }
+        for (final Entry<String, LotusMatchLog.Seat> e : log.seats.entrySet()) {
+            final LotusMatchLog.Seat s = e.getValue();
+            sb.append(",").append(quote(e.getKey())).append(":{");
+            field(sb, "startingLife", s.startingLife).append(",");
+            field(sb, "finalLife", s.finalLife).append(",");
+            field(sb, "maxLife", s.maxLife).append(",");
+            field(sb, "minLife", s.minLife).append(",");
+            field(sb, "lifeGained", s.lifeGained).append(",");
+            field(sb, "lifeLost", s.lifeLost).append(",");
+            field(sb, "poison", s.poison).append(",");
+            field(sb, "library", s.library).append(",");
+            field(sb, "hand", s.hand).append(",");
+            field(sb, "mulligans", s.mulligans).append(",");
+            field(sb, "landsPlayed", s.landsPlayed).append(",");
+            field(sb, "tokensCreated", s.tokensCreated).append(",");
+            field(sb, "landAttacks", s.landAttacks).append(",");
+            field(sb, "artifactAttacks", s.artifactAttacks).append(",");
+            field(sb, "tokenAttacks", s.tokenAttacks).append(",");
+            counts(sb, "cast", s.cast).append(",");
+            counts(sb, "activated", s.activated).append(",");
+            counts(sb, "triggered", s.triggered).append(",");
+            counts(sb, "attacked", s.attacked).append(",");
+            counts(sb, "combatDamage", s.combatDamage).append(",");
+            counts(sb, "otherDamage", s.otherDamage).append(",");
+            counts(sb, "died", s.died).append(",");
+            counts(sb, "battlefield", s.battlefield);
+            sb.append("}");
+        }
+        sb.append("}");
+    }
+
+    private static StringBuilder counts(final StringBuilder sb, final String name, final Map<String, Integer> m) {
+        sb.append(quote(name)).append(":{");
+        boolean first = true;
+        for (final Entry<String, Integer> e : m.entrySet()) {
+            if (!first) {
+                sb.append(",");
+            }
+            first = false;
+            sb.append(quote(e.getKey())).append(":").append(e.getValue());
+        }
+        return sb.append("}");
     }
 
     public static void writeFailure(final String message) {
