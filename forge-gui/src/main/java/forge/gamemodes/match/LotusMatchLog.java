@@ -70,7 +70,7 @@ final class LotusMatchLog {
     /** Starts a log for the game that is about to take its first turn. */
     static LotusMatchLog begin(final Game game, final RegisteredPlayer human, final RegisteredPlayer ai) {
         final LotusMatchLog log = new LotusMatchLog(game);
-        for (final Player p : game.getPlayers()) {
+        for (final Player p : game.getRegisteredPlayers()) {
             final String seat = p.getRegisteredPlayer() == human ? "human" : p.getRegisteredPlayer() == ai ? "ai" : "other";
             log.seatOfPlayer.put(p.getView().getId(), seat);
             final Seat s = log.seats.computeIfAbsent(seat, k -> new Seat());
@@ -197,7 +197,8 @@ final class LotusMatchLog {
 
     /** Takes the end-of-game state. Called once the game is over, before the result is written. */
     void finish() {
-        for (final Player p : game.getPlayers()) {
+        // Every registered player: getPlayers() drops the seat that lost.
+        for (final Player p : game.getRegisteredPlayers()) {
             final Seat s = seat(p.getView());
             if (s == null) {
                 continue;
