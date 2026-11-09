@@ -41,7 +41,7 @@ import forge.player.GamePlayerUtil;
  * <pre>
  * duel -id ID -h human.dck -a ai.dck -o outDir [-n "Opponent"] [-p AiProfile] [-m games]
  *      [-manaburn] [-life N] [-lifeh N] [-lifea N] [-hand N] [-vanguard] [-auto [-ph AiProfile]] [-exit SECONDS]
- * duel -id ID -puzzle file.pzl -o outDir [-n "Opponent"] [-p AiProfile] [-auto] [-exit SECONDS]
+ * duel -id ID -puzzle file.pzl -o outDir [-n "Opponent"] [-p AiProfile] [-auto | -script steps.txt] [-exit SECONDS]
  * </pre>
  *
  * {@code -life} sets both seats' starting life; {@code -lifeh} and {@code -lifea} set one
@@ -52,6 +52,11 @@ import forge.player.GamePlayerUtil;
  * {@link LotusCapabilities} lists what this build supports, for the app's version check.
  * Every entry in {@code gameOutcomes} carries a {@code log} ({@link LotusMatchLog}): per seat,
  * the cards cast, activated, triggered, attacking and dealing damage, life and the final board.
+ *
+ * {@code -script} (puzzles only) gives the human seat to {@link LotusScriptedController}, which plays an
+ * authored solution ({@link LotusPuzzleScript}) instead of searching for one; the result reports
+ * {@code script} with the steps played and the first problem, so a puzzle can be verified when
+ * Forge's AI does not find its plan.
  *
  * {@code -ph} (with {@code -auto}) gives the human seat's AI its own profile; the result's
  * {@code profileHuman} reports it.
@@ -67,6 +72,8 @@ public final class LotusDuel {
     private static Consumer<String> resultListener;
     /** One log per game of the match, in order. */
     private static final List<LotusMatchLog> logs = new ArrayList<>();
+    /** The scripted puzzle seat, when {@code -script} was given. */
+    private static LotusScriptedPlayer scripted;
 
     private LotusDuel() {
     }
@@ -227,7 +234,13 @@ public final class LotusDuel {
         final boolean auto = params.containsKey("auto");
         final String profile = params.getOrDefault("p", "");
         final RegisteredPlayer humanSeat = new RegisteredPlayer(new Deck());
-        humanSeat.setPlayer(auto ? GamePlayerUtil.createAiPlayer("Lotus (auto)", profile) : GamePlayerUtil.getGuiPlayer());
+        if (params.containsKey("script")) {
+            scripted = new LotusScriptedPlayer("Lotus (script)", LotusPuzzleScript.load(new File(params.get("script"))));
+            scripted.setAiProfile(profile.isEmpty() ? "Default" : profile);
+            humanSeat.setPlayer(scripted);
+        } else {
+            humanSeat.setPlayer(auto ? GamePlayerUtil.createAiPlayer("Lotus (auto)", profile) : GamePlayerUtil.getGuiPlayer());
+        }
         humanSeat.setStartingHand(0);
         final RegisteredPlayer aiSeat = new RegisteredPlayer(new Deck());
         aiSeat.setPlayer(GamePlayerUtil.createAiPlayer(params.getOrDefault("n", "Puzzle"), profile));
@@ -322,6 +335,14 @@ public final class LotusDuel {
         if (puzzle != null) {
             field(sb, "puzzle", puzzle.getName()).append(",");
             field(sb, "puzzleSolved", humanWins > aiWins).append(",");
+            final LotusScriptedController sc = scripted == null ? null : scripted.controller();
+            if (sc != null) {
+                sb.append("\"script\":{");
+                field(sb, "steps", sc.stepCount()).append(",");
+                field(sb, "played", sc.stepsPlayed()).append(",");
+                field(sb, "problem", sc.problem());
+                sb.append("},");
+            }
         }
         sb.append("\"gameOutcomes\":[");
         boolean firstGame = true;
