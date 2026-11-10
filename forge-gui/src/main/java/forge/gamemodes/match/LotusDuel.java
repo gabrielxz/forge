@@ -83,6 +83,11 @@ public final class LotusDuel {
         resultListener = listener;
     }
 
+    /** True once a duel's arguments are parsed: this process exists to play that one match. */
+    public static boolean isActive() {
+        return params != null;
+    }
+
     public static boolean isDuel(final String[] args) {
         return args.length > 0 && "duel".equalsIgnoreCase(args[0]);
     }

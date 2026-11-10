@@ -5,6 +5,7 @@ import com.badlogic.gdx.Input.Keys;
 import forge.Forge;
 import forge.Graphics;
 import forge.assets.FSkinImage;
+import forge.gamemodes.match.LotusDuel;
 import forge.menu.FPopupMenu;
 import forge.toolbox.FDisplayObject;
 import forge.toolbox.FOptionPane;
@@ -69,7 +70,8 @@ public abstract class LaunchScreen extends FScreen {
 
         @Override
         public final boolean tap(float x, float y, int count) {
-            if (count == 1) {
+            // A Lotus duel boots the Classic UI behind its match; the lobby must not start a second game with Forge's own saved decks.
+            if (count == 1 && !LotusDuel.isActive()) {
                 btnStart.setEnabled(false);
                 startMatch();
             }
@@ -102,7 +104,9 @@ public abstract class LaunchScreen extends FScreen {
         switch (keyCode) {
         case Keys.ENTER:
         case Keys.SPACE:
-            startMatch(); //start match on Enter or Space
+            if (!LotusDuel.isActive()) {
+                startMatch(); //start match on Enter or Space
+            }
             return true;
         }
         return super.keyDown(keyCode);
