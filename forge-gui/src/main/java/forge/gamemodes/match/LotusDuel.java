@@ -30,6 +30,9 @@ import forge.gamemodes.puzzle.PuzzleIO;
 import forge.gui.FThreads;
 import forge.gui.GuiBase;
 import forge.gui.interfaces.IGuiGame;
+import forge.item.IPaperCard;
+import forge.item.PaperCard;
+import forge.model.FModel;
 import forge.player.GamePlayerUtil;
 
 /**
@@ -40,12 +43,15 @@ import forge.player.GamePlayerUtil;
  *
  * <pre>
  * duel -id ID -h human.dck -a ai.dck -o outDir [-n "Opponent"] [-p AiProfile] [-m games]
- *      [-manaburn] [-life N] [-lifeh N] [-lifea N] [-hand N] [-vanguard] [-auto [-ph AiProfile]] [-exit SECONDS]
+ *      [-manaburn] [-life N] [-lifeh N] [-lifea N] [-hand N] [-handh N] [-handa N]
+ *      [-boardh "Card;Card"] [-boarda "Card;Card"] [-vanguard] [-auto [-ph AiProfile]] [-exit SECONDS]
  * duel -id ID -puzzle file.pzl -o outDir [-n "Opponent"] [-p AiProfile] [-auto | -script steps.txt] [-exit SECONDS]
  * </pre>
  *
  * {@code -life} sets both seats' starting life; {@code -lifeh} and {@code -lifea} set one
- * seat each. {@code -hand} sets both opening hand sizes. {@code -vanguard} plays the
+ * seat each. {@code -hand} sets both opening hand sizes; {@code -handh} and {@code -handa}
+ * set one seat each. {@code -boardh} and {@code -boarda} name cards a seat starts with on the
+ * battlefield, separated by semicolons. {@code -vanguard} plays the
  * Vanguard variant: each deck's [Avatar] section is that seat's avatar, and the avatar's
  * life and hand modifiers apply on top of the starting values. {@code -puzzle} plays a Forge
  * puzzle file instead of two decks; the human seat solves it when the human wins.
@@ -74,6 +80,9 @@ public final class LotusDuel {
     private static final List<LotusMatchLog> logs = new ArrayList<>();
     /** The scripted puzzle seat, when {@code -script} was given. */
     private static LotusScriptedPlayer scripted;
+    /** Cards each seat starts with on the battlefield ({@code -boardh}, {@code -boarda}), reported in the result. */
+    private static List<String> boardHuman = new ArrayList<>();
+    private static List<String> boardAi = new ArrayList<>();
 
     private LotusDuel() {
     }
@@ -127,11 +136,52 @@ public final class LotusDuel {
         } catch (final RuntimeException ex) {
             ex.printStackTrace();
             writeFailure(ex.toString());
+            // A match that could not start leaves nothing to play: close as a finished one does, so the launcher is not left waiting.
+            scheduleExit(exitAction);
         }
     }
 
     private static int intParam(final String key) {
         return Integer.parseInt(params.get(key));
+    }
+
+    /** The card names of a {@code -boardh} or {@code -boarda} argument, separated by semicolons. */
+    private static List<String> startingBoard(final String key) {
+        final List<String> names = new ArrayList<>();
+        final String raw = params.get(key);
+        if (raw == null) {
+            return names;
+        }
+        for (final String part : raw.split(";")) {
+            final String name = part.trim();
+            if (!name.isEmpty()) {
+                names.add(name);
+            }
+        }
+        return names;
+    }
+
+    private static List<IPaperCard> papers(final List<String> names) {
+        final List<IPaperCard> cards = new ArrayList<>();
+        for (final String name : names) {
+            final PaperCard card = FModel.getMagicDb().getCommonCards().getCard(name);
+            if (card == null) {
+                throw new IllegalArgumentException("No such card for a starting board: " + name);
+            }
+            cards.add(card);
+        }
+        return cards;
+    }
+
+    private static void names(final StringBuilder sb, final String key, final List<String> names) {
+        sb.append(quote(key)).append(":[");
+        for (int i = 0; i < names.size(); i++) {
+            if (i > 0) {
+                sb.append(",");
+            }
+            sb.append(quote(names.get(i)));
+        }
+        sb.append("]");
     }
 
     private static void startMatch(final Runnable exitAction) {
@@ -168,6 +218,21 @@ public final class LotusDuel {
         if (params.containsKey("hand")) {
             humanSeat.setStartingHand(intParam("hand"));
             aiSeat.setStartingHand(intParam("hand"));
+        }
+        if (params.containsKey("handh")) {
+            humanSeat.setStartingHand(intParam("handh"));
+        }
+        if (params.containsKey("handa")) {
+            aiSeat.setStartingHand(intParam("handa"));
+        }
+        // House rules: cards a seat starts with on the battlefield, by name. An unknown name fails the match before it starts.
+        boardHuman = startingBoard("boardh");
+        boardAi = startingBoard("boarda");
+        if (!boardHuman.isEmpty()) {
+            humanSeat.addExtraCardsOnBattlefield(papers(boardHuman));
+        }
+        if (!boardAi.isEmpty()) {
+            aiSeat.addExtraCardsOnBattlefield(papers(boardAi));
         }
         final boolean vanguard = params.containsKey("vanguard");
         if (vanguard) {
@@ -337,6 +402,10 @@ public final class LotusDuel {
         field(sb, "startingLifeAi", aiSeat.getStartingLife()).append(",");
         field(sb, "startingHandHuman", humanSeat.getStartingHand()).append(",");
         field(sb, "startingHandAi", aiSeat.getStartingHand()).append(",");
+        names(sb, "boardHuman", boardHuman);
+        sb.append(",");
+        names(sb, "boardAi", boardAi);
+        sb.append(",");
         if (puzzle != null) {
             field(sb, "puzzle", puzzle.getName()).append(",");
             field(sb, "puzzleSolved", humanWins > aiWins).append(",");
